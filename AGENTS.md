@@ -162,8 +162,10 @@ only erasable syntax, `.ts` in imports). A probe is one expression typed against
 - **Files stay under ~300-400 lines** (the user's rule): split a module before it grows past that. `src/main.ts`
   starts the loading and picks WebGPU or WebGL; `webgpu-start.ts` is the WebGPU mode's setup, `webgpu-forest.ts` its
   forest and impostors, `webgpu-frame.ts` its frame; `lighting.ts` (sky, fog, sun, shadow map), `resolution.ts`,
-  `auto-quality.ts`, `textures.ts`, `placement.ts`, `warmup.ts` (the startup's shader compiles) and `harness-api.ts`
-  (`window.__demo`) are split out of it.
+  `auto-quality.ts` (the controller: how it steps tau, resolution and tiers) with `auto-zoom.ts` (tau across the 5x zoom),
+  `auto-trial.ts` (the resolution's trials and holds), `auto-remember.ts` (where it settled, per screen) and
+  `tier-costs.ts` (what a tier saves), `textures.ts`, `placement.ts`, `warmup.ts` (the startup's shader compiles) and
+  `harness-api.ts` (`window.__demo`) are split out of it.
 - **The library** (issue #17): `src/nanite-lib/` is the generic Nanite-style renderer, which another three.js project
   could take as it is. Nothing in it imports from outside it but `three/webgpu`, `three/tsl` and `meshoptimizer`
   (`tools/check-lib.ts`, part of `typecheck` and `build`, fails on anything else). The demo imports it through

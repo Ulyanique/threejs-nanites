@@ -4,28 +4,22 @@
 // that twitches every frame makes the whole forest shimmer. Past the coarsest tau it lowers the resolution instead
 // (down to half the pixel ratio, in slower steps: each one restarts the TAA history); much of the cost doesn't depend
 // on detail (fill, the culling of 2.5M instances), and phones hit that.
-// The 5x zoom is another scene for the GPU (the far forest at full detail). tau moves with the zoom as it eases, in and
-// out (`zoomTau`), and nothing changes after: the LOD goes by tau / zoom, so up to tau x zoom a statue's cut is the one it
-// had unzoomed, and past that it only gets finer, up to tau `auto.maxTau`. Stepping to the budget a second after the zoom
-// took the wings off the small statues (Lucy forest `oblique` at 1440p, tau 4.7 to 8: 10 -> 21% of a 17-32 px statue's
-// shape, `--lodcheck`; the user: "we should be making them finer, not coarser"), and lowering the resolution, which the
-// LOD and the impostors' sizes go by, was worse ("it changes statues noticeably"). Holding the unzoomed tau instead
-// overflowed the cluster list from tau ~4 down (`--probe=caps`), dropping runs of neighbours as the view panned (the
-// user: "groups of adjacent statues" flicker; `--dolly --step=0 --turn=0.02`: 64k events at tau 1, 240 at 4.7 or 8) at
-// 25-30 ms. Only frames over 1.5 x ZOOM_FLOOR coarsen it once zoomed.
+// Split by stage (issue #86): the zoom's tau is src/auto-zoom.ts, the resolution's trials and holds src/auto-trial.ts,
+// the tiers what they switch (src/low-tiers.ts), what they save (src/tier-costs.ts) and where it settled
+// (src/auto-remember.ts); this file is the controller: how it steps tau, resolution and tiers, and what it steers by.
 import * as THREE from 'three/webgpu';
 import type { AutoQuality } from './hud.ts';
 import { gpuBackend } from './three-gaps.ts';
 import { createTierCosts } from './tier-costs.ts';
 import { createRemember } from './auto-remember.ts';
+import { createAutoTrial, SETTLE } from './auto-trial.ts';
+import { createAutoZoom } from './auto-zoom.ts';
 
 /** While zoomed, `step`'s `over` is the frame time over this (ms): past 1.5 it coarsens, past ZOOM_RES the resolution drops. */
 const ZOOM_FLOOR = 50;
 const ZOOM_RES = 2.5;
 /** Frames this much slower than the display, the main thread idle: the GPU is behind (`?behind=`, see behindMs). */
 const BEHIND = Number(new URLSearchParams(location.search).get('behind') ?? 1.2);
-/** The zoom's coarsest tau on the low-end tiers (`?zoomlowtau=`; see zoomTau). */
-const ZOOM_LOW_TAU = Number(new URLSearchParams(location.search).get('zoomlowtau') ?? 16);
 /** The low-end tiers (see `tier`): how many, the least time on one before the next (ms), how far under the budget to come back. */
 // (4 the lite tier, 5 it with the plain ground: src/low-tiers.ts. Past maxTau, up to LOW_MAX_TAU, from the lite tier on; 5 only
 // after that: the plain ground reads as a lawn, coarser far trees hardly show)
@@ -43,8 +37,6 @@ const START_LITE = new URLSearchParams(location.search).get('autostart') !== 'fu
 const BOUNCE_MS = 30000, BOUNCE_HOLD = 120000;
 /** The coarsest tau on the last tier at the lowest resolution (`?lowmaxtau=`). */
 const LOW_MAX_TAU = Number(new URLSearchParams(location.search).get('lowmaxtau') ?? 16);
-/** A resolution step's trial: how long it's measured before and after (ms), and the share of its share of the pixels it must save. */
-const SETTLE = 2000, PAYS = 5;
 /** Far over the budget (x2): the wait between steps (ms). */
 const HURRY_MS = 700;
 /**
@@ -71,15 +63,8 @@ export function createAutoQuality(
   zoom: { zoom: number; zoomTarget: number } | null,
   setTier: (tier: number) => void = () => {},
 ): { step: (dt: number) => void; followZoom: () => void; log: (text: string) => void; hold: (tier: number) => void } {
-  let lastAdjust = 0;
-  // the unzoomed (tau, scale) while zoomed
-  let saved: [number, number] | null = null;
-  let zoomState = false, wasOn = auto.on, lastZoom = zoom?.zoom ?? 1, written = tau.value;
+  let lastAdjust = 0, underAt = 0;
   const minTau = (): number => auto.minTau ?? 1;
-  // (on the low-end tiers the zoom may coarsen to ZOOM_LOW_TAU: the AMD PC's Lucy forest zoomed at tau 8 was 14.9 ms, over its
-  // budget, and the user saw it lag as they panned; at 16 11.5 ms, the small statues' faces gone but their shapes kept; 24 broke
-  // them up. A fast GPU never gets to the tiers, so its zoom is as before)
-  const zoomTau = (t: number, z: number): number => Math.min(t * z, Math.max(t, tier >= 1 ? Math.max(auto.maxTau, ZOOM_LOW_TAU) : auto.maxTau));
   // Past the coarsest tau, the low-end tiers, what's least seen first. Tier 1 comes before the resolution (it's hardly seen, the blur
   // is), the others after it: with the lowest resolution, or one that doesn't pay. (The laptop's report: a third cut-off and short
   // windows read a step as not paying, and it sat at 75% with tier 3's flat shadows, at 48 fps where 64% had 55: --probe=autosim.)
@@ -93,40 +78,28 @@ export function createAutoQuality(
     (auto.trials ??= []).push(`${(performance.now() / 1000).toFixed(0)}s ${text}`);
     if (auto.trials.length > 16) auto.trials.shift();
   };
+  let gen = 0; // (bumped while the view changes under it: a timestamp readback still in flight was the old view's)
+  /** Starts the measurement over: the view just changed under it. */
+  const restart = (): void => {
+    auto.gpuMs = 0;
+    gen++;
+    lastAdjust = performance.now();
+  };
+  const trial = createAutoTrial({ auto, setScale, restart, log: logStep });
+  /** tau follows the 5x zoom, in and out (src/auto-zoom.ts). */
+  const zooming = createAutoZoom({ auto, tau, zoom, setScale, tier: () => tier, restart, clearTrial: () => trial.clear() });
   const costs = createTierCosts(); // (what each tier saves from submit to done: src/tier-costs.ts)
   let lastQ = 0;
   const setTierTo = (t: number): void => {
     costs.stepping(tier, t, lastQ);
     logStep(`tier ${tier}->${t} at ${auto.gpuMs.toFixed(1)} ms, resolution ${auto.scale.toFixed(2)}`);
     tier = t;
-    if (t < LITE_TIER && tau.value > auto.maxTau && !zoomState) tau.value = auto.maxTau; // (past maxTau only from the lite tier)
+    if (t < LITE_TIER && tau.value > auto.maxTau && !zooming.zoomed) tau.value = auto.maxTau; // (past maxTau only from the lite tier)
     tierAt = performance.now();
     auto.tier = t;
     setTier(t);
   };
-  let gen = 0; // (bumped while the view changes under it: a timestamp readback still in flight was the old view's)
-  // A resolution step down is a trial: if it saved under a fifth of its share of the pixels, the cost isn't the
-  // pixels (a phone 8 km up: 317k impostors and their shadows, half the pixels saved 9%), so it goes back and the
-  // resolution holds (see `futile`): it only blurred the image ("makes it look lame", the user).
-  // (compared by the median of the raw samples since the last change: the eased time lags every tau step)
-  let trial: { from: number; before: number; at: number } | null = null;
-  let futile: { gpu: number; at: number } | null = null;
-  let scaleHold = 0, lastUp = -1e9, underAt = 0;
-  /** The resolution it last had to leave, and until when it stays below it: a noisy GPU's good seconds climbed back to it, 50% to 96% and down every 20 s. */
-  let ceiling = Infinity, ceilingUntil = 0;
-  const recent: [number, number][] = []; // (time, GPU ms) of each raw sample, the last 3 s
-  const median = (from: number, to: number): number => {
-    const v = recent.filter(([t]) => t > from && t <= to).map(([, m]) => m).sort((a, b) => a - b);
-    return v.length >= 3 ? v[v.length >> 1] : NaN;
-  };
-  auto.forget = (): void => {
-    trial = futile = null;
-    recent.length = 0;
-    // (and the holds a step down left: the AMD PC's spawn stepped 69 -> 50% with the leaf prepass off, the prepass trial found it
-    // paid 1 ms a few seconds later, and the resolution was still held at 50% for a minute)
-    scaleHold = ceilingUntil = 0;
-    ceiling = Infinity;
-  };
+  auto.forget = (): void => trial.forget();
 
   const step = (over: number, timed: boolean): void => {
     const now = performance.now();
@@ -135,16 +108,16 @@ export function createAutoQuality(
     // seconds of slow frames, and /1.1 seconds of lost detail after
     const far = over > 1.5 || over < 0.5;
     // (twice the budget or more: no trials and short waits. The AMD PC took 16 s at 15-17 fps to reach tier 3 from the start)
-    const hurry = over > 2 && !zoomState;
+    const hurry = over > 2 && !zooming.zoomed;
     // (slower while the resolution is lowered: each change restarts the TAA history; quicker on the way back up)
     if (now - lastAdjust < (far ? 250 : auto.scale !== 1 ? (over < 0.85 ? 700 : 1500) : 500)) return;
     // (zoomed, only past the floor, and never back up: it stays at the setting it was zoomed in with)
-    const limit = zoomState ? 1.5 : 1.1;
-    if (zoomState && over <= limit) return;
+    const limit = zooming.zoomed ? 1.5 : 1.1;
+    if (zooming.zoomed && over <= limit) return;
     // over the budget, the resolution above the base goes first (it's the extra: full detail came before it)
     if (over > limit && auto.scale > 1) setScale(Math.max(1, auto.scale * (far ? 0.75 : 0.85)));
     else if (over > limit && tau.value < auto.maxTau) tau.value = Math.min(auto.maxTau, tau.value * Math.min(far ? 1.6 : 1.3, over));
-    else if (!zoomState && over > limit && tier < MAX_TIER && tau.value >= (tier >= LITE_TIER ? LOW_MAX_TAU : auto.maxTau) && (tier === 0 || auto.scale <= 0.505 || futile)) {
+    else if (!zooming.zoomed && over > limit && tier < MAX_TIER && tau.value >= (tier >= LITE_TIER ? LOW_MAX_TAU : auto.maxTau) && (tier === 0 || auto.scale <= 0.505 || trial.futile)) {
       const wait = hurry ? HURRY_MS : TIER_MS;
       if (now - tierAt < wait || now - underAt < wait) return;
       // (back down soon after coming back up: held there. Within 3 s it was a minute; the AMD PC flying between the statues and
@@ -155,20 +128,16 @@ export function createAutoQuality(
       if (timed) restart();
       return;
     }
-    else if (over > (zoomState ? ZOOM_RES : limit) && auto.scale > 0.505 && !futile) {
+    else if (over > (zooming.zoomed ? ZOOM_RES : limit) && auto.scale > 0.505 && !trial.futile) {
       // (settled: a tier eases in over 1.5 s, and a short window of a noisy GPU's samples decides nothing)
-      if (timed && !zoomState && now - lastAdjust < (hurry ? HURRY_MS : SETTLE)) return;
-      const before = median(Math.max(lastAdjust + 200, now - SETTLE), now);
+      if (timed && !zooming.zoomed && now - lastAdjust < (hurry ? HURRY_MS : SETTLE)) return;
+      const before = trial.median(Math.max(lastAdjust + 200, now - SETTLE), now);
       if (timed && !(before > 0)) return; // (not measured since the last change yet)
-      const to = Math.max(0.5, auto.scale * (zoomState ? (far ? 0.75 : 0.85) : Math.SQRT1_2));
+      const to = Math.max(0.5, auto.scale * (zooming.zoomed ? (far ? 0.75 : 0.85) : Math.SQRT1_2));
       // (a small last step saves too little to read: no trial. It's on the way to the lowest anyway)
-      if (timed && !hurry && 1 - (to / auto.scale) ** 2 > 0.4) trial = { from: auto.scale, before, at: now };
+      if (timed && !hurry && 1 - (to / auto.scale) ** 2 > 0.4) trial.start(auto.scale, before, now);
       // (back up too soon after coming down, it hunts, and each step is seen: the longer if it came straight back)
-      if (!zoomState) {
-        scaleHold = now + (now - lastUp < 10000 ? 60000 : 10000);
-        ceiling = auto.scale;
-        ceilingUntil = now + 60000;
-      }
+      if (!zooming.zoomed) trial.steppedDown(now, auto.scale);
       // (half the pixels at once, outside the zoom: what's over a noisy GPU's swings. In steps of 28% the laptop's trials could
       // read under the cut-off when half the pixels saved it 5 of 21 ms; the way back up is in small steps)
       setScale(to);
@@ -177,7 +146,7 @@ export function createAutoQuality(
     // at the last tier and the lowest resolution, still over: coarser past maxTau, up to LOW_MAX_TAU (the AMD PC among the
     // Lucy forest's statues: tier 3, 50%, tau 8, 15-16 ms of timers, 33-37 ms from submit to done; their geometry is ~6 ms
     // of it, and at 16 a zoomed statue kept its shape). Back to maxTau when the tier is left (setTierTo)
-    else if (!zoomState && over > limit && tier >= LITE_TIER && auto.scale <= 0.505 && tau.value < LOW_MAX_TAU) {
+    else if (!zooming.zoomed && over > limit && tier >= LITE_TIER && auto.scale <= 0.505 && tau.value < LOW_MAX_TAU) {
       if (timed && now - lastAdjust < (hurry ? HURRY_MS : SETTLE)) return;
       tau.value = Math.min(LOW_MAX_TAU, tau.value * Math.min(1.3, over));
       lowTauAt = now;
@@ -187,14 +156,14 @@ export function createAutoQuality(
     else if (upBlocked) return;
     // and back down from there first, before anything else comes back: slowly (the route between the statues and above them
     // swung the cost every few seconds, and a quick way back undid each climb before it reached them)
-    else if (!zoomState && tau.value > auto.maxTau && over < 0.6 && now - lowTauAt > 10000) tau.value = Math.max(auto.maxTau, tau.value / 1.15);
+    else if (!zooming.zoomed && tau.value > auto.maxTau && over < 0.6 && now - lowTauAt > 10000) tau.value = Math.max(auto.maxTau, tau.value / 1.15);
     // (nothing else comes back meanwhile, but the resolution at the lite tiers: the lite start's tau 16 held it at half on the AMD
     // PC at 68% of the budget, 9.1 of 13.3 ms, under 60 for good, the image "blurry" with ~40% of the frame to spare)
-    else if (!zoomState && tau.value > auto.maxTau && !(tier >= LITE_TIER && auto.scale < 1)) return;
+    else if (!zooming.zoomed && tau.value > auto.maxTau && !(tier >= LITE_TIER && auto.scale < 1)) return;
     // back up: the resolution first (it's what reads as sharp), under 85% of the budget (a step adds less than its
     // x1.38 pixels: the culling and the shadow map don't grow), then the detail, once the resolution is back.
     // "Under 60%" left it stuck blurry at ground level after the orbit (the user): 60-110% at half resolution.
-    else if (zoomState) return;
+    else if (zooming.zoomed) return;
     // (tier 1 goes last, with the resolution back: it came first)
     // (nothing else comes back while a tier's step is measured, src/tier-costs.ts: within those 3 s the resolution went 50 -> 81%
     // on the AMD PC, the cost was put down to tier 4, and it was held at 5 and 50% for the rest of the flight)
@@ -210,9 +179,8 @@ export function createAutoQuality(
       }
       return;
     }
-    else if (auto.scale < 1 && over < 0.85 && now > scaleHold) {
-      if (over > 0.5 && now < ceilingUntil && auto.scale / 0.85 >= ceiling) return; // (far under: the cost has changed)
-      lastUp = now;
+    else if (auto.scale < 1 && over < 0.85 && trial.rises(now, over, auto.scale)) {
+      trial.rose(now);
       setScale(Math.min(1, auto.scale / 0.85));
       // (each step up measured afresh before the next: the eased GPU time lags, and the AMD PC's spawn went 50 -> 69% in a
       // second, 14.7 ms, back to 50% and held there a minute)
@@ -231,45 +199,6 @@ export function createAutoQuality(
     lastAdjust = now;
   };
 
-  /** Starts the measurement over: the view just changed under it. */
-  const restart = (): void => {
-    auto.gpuMs = 0;
-    gen++;
-    lastAdjust = performance.now();
-  };
-
-  /**
-   * tau follows the zoom as it eases; zooming out restores the unzoomed setting. Called with the zoom, before the culling:
-   * run after the frame, every frame was culled at the new zoom with the last frame's tau. The first frames of the ease move
-   * the zoom by half each, and the Lucy forest's triangles go by about 1 / tau^2.5: 337k clusters mid-way against 70k at
-   * either end (the user: "spikes to 20+ mil triangles").
-   */
-  const followZoom = (): void => {
-    if (auto.on && !wasOn) saved = null; // (a preset was on in between: start over)
-    wasOn = auto.on;
-    if (!zoom) return;
-    // (the frames while it eases in or out are neither view's: zooming out at the zoomed tau they're slow, and they
-    // stepped the unzoomed tau up)
-    if (Math.abs(zoom.zoom - zoom.zoomTarget) > 0.05 * zoom.zoomTarget) restart();
-    const z = zoom.zoomTarget > 1;
-    if (z !== zoomState) {
-      zoomState = z;
-      trial = futile = null;
-      if (z && !saved) {
-        saved = [tau.value, auto.scale]; // (kept if it's zoomed again on the way out)
-        written = tau.value;
-      }
-      else if (saved && auto.on && saved[1] !== auto.scale) setScale(saved[1]);
-      restart();
-    }
-    // (a preset's or a manual tau too: at tau 1-3 the zoom filled the cluster list. One set by hand while zoomed stays:
-    // nothing follows the zoom any more, nothing is restored)
-    if (saved && !auto.on && tau.value !== written) saved = null;
-    if (saved && zoom.zoom !== lastZoom) written = tau.value = zoomTau(saved[0], zoom.zoom);
-    lastZoom = zoom.zoom;
-    if (!z && zoom.zoom === 1) saved = null;
-  };
-
   // where it settled, kept per screen, or the lite start (src/auto-remember.ts)
   const remember = createRemember(auto, tau, {
     start: (to) => {
@@ -283,7 +212,7 @@ export function createAutoQuality(
       lastAdjust = performance.now();
     },
     current: () => ({ tier, scale: auto.scale, tau: tau.value }),
-    still: (now) => !zoomState && now - lastAdjust >= 8000 && now - tierAt >= 8000,
+    still: (now) => !zooming.zoomed && now - lastAdjust >= 8000 && now - tierAt >= 8000,
     lite: () => (START_LITE && auto.budget / 0.8 >= 12 ? MAX_TIER : 0),
   });
 
@@ -312,12 +241,12 @@ export function createAutoQuality(
     paces.push([performance.now(), dt * 1000]);
     // (a preset or a manual tau: they're auto quality's to give up; Profile GPU only holds it still, and measures what's on)
     if (!auto.on && !auto.holding && tier > 0) setTierTo(0);
-    if (auto.on && !saved && tau.value < minTau()) tau.value = minTau(); // (switched on from a finer preset)
+    if (auto.on && !zooming.saved && tau.value < minTau()) tau.value = minTau(); // (switched on from a finer preset)
     // frame time, always: under 20 fps it lowers the quality whatever the GPU timings say (a Mac's readback stalled
     // after two steps and left it at 6 fps with tau 1.69); without timestamp queries it's the only signal (vs 60 fps)
     auto.frameMs = auto.frameMs ? auto.frameMs * 0.95 + dt * 50 : dt * 1000;
     const timed = gpuBackend(renderer).trackTimestamp, now = performance.now();
-    if (auto.on && (!timed || auto.frameMs > 50)) step(auto.frameMs / (zoomState ? ZOOM_FLOOR : timed ? 50 : 16.7), false);
+    if (auto.on && (!timed || auto.frameMs > 50)) step(auto.frameMs / (zooming.zoomed ? ZOOM_FLOOR : timed ? 50 : 16.7), false);
     if (!timed) return;
     if (auto.busy && now - (auto.busySince ?? 0) < 1000) return; // (a readback that never settles is dropped)
     auto.busy = true;
@@ -336,26 +265,9 @@ export function createAutoQuality(
       auto.computeMs = ease(auto.computeMs, c || 0);
       auto.onSample?.(r, c || 0);
       const t = performance.now();
-      recent.push([t, g]);
-      while (recent.length && recent[0][0] < t - 3000) recent.shift();
-      if (trial && t - trial.at > SETTLE) {
-        const after = median(trial.at + 300, t);
-        if (!(after > 0) && t - trial.at < SETTLE * 2) return; // (a few more samples)
-        const pixels = 1 - (auto.scale / trial.from) ** 2, saved = 1 - after / trial.before;
-        logStep(`${trial.from.toFixed(2)}->${auto.scale.toFixed(2)} ${trial.before.toFixed(2)}->${after.toFixed(2)} ms: saved ${(saved * 100).toFixed(0)}% of ${(pixels * 100).toFixed(0)}% pixels`);
-        if (saved < pixels / PAYS && auto.on) {
-          setScale(trial.from);
-          futile = { gpu: trial.before, at: t };
-          restart();
-        }
-        trial = null;
-        return;
-      }
-      if (trial) return; // (no other step while one is on trial)
-      const m = median(Math.max(lastAdjust + 200, t - 1000), t);
-      // (held until the cost changes by half, not before 10 s, or for a minute: each retry is a second of blur, and
-      // GPU timings drift by 30% on their own)
-      if (futile && ((m > 0 && Math.abs(m / futile.gpu - 1) > 0.5 && t - futile.at > 10000) || t - futile.at > 60000)) futile = null;
+      if (trial.sample(t, g)) return; // (a trial on, or just ended)
+      const m = trial.median(Math.max(lastAdjust + 200, t - 1000), t);
+      trial.lapse(m, t);
       // (the median of the last second: a single low sample after a change took a tier back, eased from nothing)
       const behind = behindMs(t);
       // (how much the timers under-read when the frames fell behind, kept and eased back to 1 over minutes: going by the timers
@@ -369,7 +281,7 @@ export function createAutoQuality(
       else underRead = 1 + (underRead - 1) * 0.5 ** ((t - underAt2) / UNDER_HALF);
       underAt2 = t;
       auto.underRead = underRead;
-      if (behind > m && t - behindLogged > 10000 && auto.on && !zoomState) {
+      if (behind > m && t - behindLogged > 10000 && auto.on && !zooming.zoomed) {
         behindLogged = t;
         logStep(`frames behind the display: ${(behind / 0.8).toFixed(1)} ms paced, GPU timers ${m.toFixed(1)} ms: steering by the frames`);
       }
@@ -381,7 +293,7 @@ export function createAutoQuality(
       const q = slowGpu() ? auto.queueMs ?? 0 : 0;
       lastQ = q;
       const display = auto.budget / 0.8;
-      if (costs.sample(q, t, tier, display, logStep) && auto.on && !zoomState) {
+      if (costs.sample(q, t, tier, display, logStep) && auto.on && !zooming.zoomed) {
         setTierTo(tier + 1);
         tierHold = t + BOUNCE_HOLD;
       }
@@ -395,7 +307,7 @@ export function createAutoQuality(
       const behindNow = behindSince && t - behindSince > SUSTAIN ? behind : 0;
       upBlocked = q > display * 0.9 || behind > 0;
       auto.steer = [m, behindNow, queued];
-      if (auto.on && !zoomState && m > 0) step(Math.max(m * underRead, behindNow, queued) / auto.budget, true);
+      if (auto.on && !zooming.zoomed && m > 0) step(Math.max(m * underRead, behindNow, queued) / auto.budget, true);
     }, (err) => {
       auto.busy = false;
       console.warn('GPU timestamp readback failed', err);
@@ -410,5 +322,5 @@ export function createAutoQuality(
     auto.holding = true;
     setTierTo(t);
   };
-  return { step: perFrame, followZoom, log: logStep, hold };
+  return { step: perFrame, followZoom: zooming.follow, log: logStep, hold };
 }
